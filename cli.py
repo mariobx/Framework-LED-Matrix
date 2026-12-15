@@ -44,8 +44,10 @@ USAGE:
     frameworkled kb mode cycle_left_right --speed 128
     frameworkled kb brightness 180
     frameworkled kb key-brightness all 90
-    frameworkled kb set-key 0 cyan --brightness 255
-    frameworkled kb set-keys '{"0": "#ff0000", "1": [0, 255, 0]}' --json
+    frameworkled kb set-key SPACE amber --brightness 255
+    frameworkled kb set-keys '{"WASD": "cyan", "ARROWS": "magenta", "ESC": "red"}' --json
+    frameworkled kb mood cyberpunk
+    frameworkled kb mood --list
     frameworkled kb fill white --brightness 60 --hold 3 --restore
     frameworkled kb snapshot layout.json
     frameworkled kb apply layout.json
@@ -56,6 +58,9 @@ USAGE:
     frameworkled led version [--json]
     frameworkled led ports [--json]
     frameworkled led brightness 180 [--which left|right|both]
+    frameworkled led art heart [--which left|right|both] [--hold 5]
+    frameworkled led art --list [--json]
+    frameworkled led bar 75 --style meter [--which both] [--hold 5]
     frameworkled led clear | fill --hold 3 | start-anim | stop-anim | reset
 
 [4] background (alias: bg): Multi-Target Screensaver
@@ -63,10 +68,14 @@ USAGE:
     frameworkled background --target keyboard --bg-color white --bg-brightness 55
     frameworkled background --target deck --max-scenes 5
 
-[5] text / anagram / math: LED Matrix Text, Anagrams, & Function Plots
+[5] text / anagram / math: LED Matrix Text, Banners, Anagrams, & Function Plots
     frameworkled text vertical "HELLO" --hold 5
+    frameworkled text scroll "FRAMEWORK 16" --direction horizontal --loops 2
     frameworkled anagram draw post
     frameworkled math plot sin
+
+[6] mcp: Zero-Dependency Stdio MCP Server for AI Agents
+    frameworkled mcp
 """
 
 try:
@@ -103,16 +112,34 @@ try:
         resolve_mode_id,
         save_snapshot,
     )
+    from framework_led_matrix.core.keyboard_keymap import (
+        ANSI_LED_COUNT,
+        led_index_to_key_name,
+        resolve_key_selector,
+    )
 
     # Display Surfaces
     from framework_led_matrix.core.surfaces import BG_SOURCES, TARGETS
 
-    # Text Rendering & Anagrams
+    # Text Rendering, Pixel Art, & Anagrams
     from framework_led_matrix.utils.anagrams import draw_anagram_on_matrix
+    from framework_led_matrix.utils.matrix_art import (
+        PRESET_ICONS,
+        draw_ascii_art,
+        draw_progress_bar,
+        scroll_text_on_matrix,
+    )
     from framework_led_matrix.utils.text_rendering import (
         draw_text_horizontal,
         draw_text_vertical,
     )
+
+    # AI Toolset & Zero-Dependency MCP Server
+    from framework_led_matrix.ai_tools import (
+        KEYBOARD_MOOD_PRESETS,
+        DeckToolController,
+    )
+    from framework_led_matrix.mcp_server import run_mcp_server
 
     # Math Functions
     from framework_led_matrix.core.math_engine import (
@@ -364,11 +391,28 @@ def _parse_rgb_json_value(raw: Any) -> tuple[int, int, int]:
     )
 
 
+def _resolve_art_input(pattern: str) -> str:
+    """Resolve a ``led art`` pattern argument (preset, ``@file``, or inline ASCII with ``\\n``)."""
+    if pattern.startswith("@"):
+        art_path = pathlib.Path(pattern[1:])
+        if not pattern[1:].strip():
+            raise ValueError("Missing file path after '@' in art pattern.")
+        return art_path.read_text(encoding="utf-8")
+    if "\\n" in pattern:
+        return pattern.replace("\\r\\n", "\n").replace("\\n", "\n")
+    return pattern
+
+
 def _parse_set_keys_spec(
     spec: str,
     led_count: int | None = None,
 ) -> tuple[dict[int, tuple[int, int, int]], dict[int, int]]:
-    """Parse and validate a ``kb set-keys`` JSON string or ``@file.json`` payload."""
+    """Parse and validate a ``kb set-keys`` JSON string or ``@file.json`` payload.
+
+    Accepts numeric LED indices (``"0"``, ``0``), key names (``"W"``, ``"SPACE"``,
+    ``"ESC"``), zones (``"WASD"``, ``"ARROWS"``, ``"F-ROW"``), ranges (``"F1-F12"``,
+    ``"0-16"``), and comma-separated combinations via :func:`resolve_key_selector`.
+    """
     if spec.startswith("@"):
         file_path = pathlib.Path(spec[1:])
         raw_text = file_path.read_text(encoding="utf-8")
@@ -382,22 +426,14 @@ def _parse_set_keys_spec(
 
     color_updates: dict[int, tuple[int, int, int]] = {}
     brightness_updates: dict[int, int] = {}
+    eff_led_count = led_count if led_count is not None else ANSI_LED_COUNT
 
-    def _validate_idx(raw_idx: Any) -> int:
-        if isinstance(raw_idx, bool):
-            raise ValueError(f"LED index cannot be bool: {raw_idx!r}")
-        if isinstance(raw_idx, int):
-            idx = raw_idx
-        elif isinstance(raw_idx, str) and raw_idx.strip().lstrip("+-").isdigit():
-            idx = int(raw_idx.strip())
-        else:
-            raise ValueError(f"Invalid LED index: {raw_idx!r}")
-        if idx < 0 or (led_count is not None and idx >= led_count):
-            hi = f"{led_count - 1}" if led_count is not None else "led_count - 1"
-            raise ValueError(
-                f"LED index {idx} out of range (expected 0..{hi})."
-            )
-        return idx
+    def _resolve_selector(raw_sel: Any) -> list[int]:
+        if isinstance(raw_sel, bool):
+            raise ValueError(f"Key selector cannot be bool: {raw_sel!r}")
+        if not isinstance(raw_sel, (int, str)):
+            raise ValueError(f"Invalid key selector: {raw_sel!r}")
+        return resolve_key_selector(raw_sel, led_count=eff_led_count)
 
     def _validate_bri(raw_bri: Any) -> int:
         if isinstance(raw_bri, bool) or not isinstance(raw_bri, int) or not (0 <= raw_bri <= 255):
@@ -406,55 +442,57 @@ def _parse_set_keys_spec(
             )
         return raw_bri
 
+    def _apply_entry(indices: list[int], entry: Any, label: str) -> None:
+        if isinstance(entry, dict):
+            rgb_val: tuple[int, int, int] | None = None
+            bri_val: int | None = None
+            if "color" in entry and entry["color"] is not None:
+                rgb_val = _parse_rgb_json_value(entry["color"])
+            elif all(k in entry for k in ("r", "g", "b")):
+                rgb_val = _parse_rgb_json_value([entry["r"], entry["g"], entry["b"]])
+            if "brightness" in entry and entry["brightness"] is not None:
+                bri_val = _validate_bri(entry["brightness"])
+            if rgb_val is None and bri_val is None:
+                raise ValueError(
+                    f"Entry for {label} must specify 'color' (or r/g/b) and/or 'brightness'."
+                )
+            for idx in indices:
+                if rgb_val is not None:
+                    color_updates[idx] = rgb_val
+                if bri_val is not None:
+                    brightness_updates[idx] = bri_val
+        else:
+            rgb_val = _parse_rgb_json_value(entry)
+            for idx in indices:
+                color_updates[idx] = rgb_val
+
     if isinstance(data, dict):
         for raw_key, entry in data.items():
-            idx = _validate_idx(raw_key)
-            if isinstance(entry, dict):
-                has_any = False
-                if "color" in entry and entry["color"] is not None:
-                    color_updates[idx] = _parse_rgb_json_value(entry["color"])
-                    has_any = True
-                elif all(k in entry for k in ("r", "g", "b")):
-                    color_updates[idx] = _parse_rgb_json_value(
-                        [entry["r"], entry["g"], entry["b"]]
-                    )
-                    has_any = True
-                if "brightness" in entry and entry["brightness"] is not None:
-                    brightness_updates[idx] = _validate_bri(entry["brightness"])
-                    has_any = True
-                if not has_any:
-                    raise ValueError(
-                        f"Entry for LED {idx} must specify 'color' (or r/g/b) and/or 'brightness'."
-                    )
-            else:
-                color_updates[idx] = _parse_rgb_json_value(entry)
+            indices = _resolve_selector(raw_key)
+            _apply_entry(indices, entry, f"selector {raw_key!r}")
     elif isinstance(data, list):
         for pos, item in enumerate(data):
-            if not isinstance(item, dict) or "index" not in item:
+            if not isinstance(item, dict):
                 raise ValueError(
-                    f"List entry {pos} must be a JSON object containing 'index'."
+                    f"List entry {pos} must be a JSON object containing 'index' or 'key'."
                 )
-            idx = _validate_idx(item["index"])
-            has_any = False
-            if "color" in item and item["color"] is not None:
-                color_updates[idx] = _parse_rgb_json_value(item["color"])
-                has_any = True
-            elif all(k in item for k in ("r", "g", "b")):
-                color_updates[idx] = _parse_rgb_json_value(
-                    [item["r"], item["g"], item["b"]]
-                )
-                has_any = True
-            if "brightness" in item and item["brightness"] is not None:
-                brightness_updates[idx] = _validate_bri(item["brightness"])
-                has_any = True
-            if not has_any:
+            has_index = "index" in item and item["index"] is not None
+            has_key = "key" in item and item["key"] is not None
+            if has_index and has_key:
                 raise ValueError(
-                    f"List entry {pos} (LED {idx}) must specify 'color' (or r/g/b) and/or 'brightness'."
+                    f"List entry {pos} cannot specify both 'index' and 'key'."
                 )
+            if not has_index and not has_key:
+                raise ValueError(
+                    f"List entry {pos} must be a JSON object containing 'index' or 'key'."
+                )
+            raw_sel = item["key"] if has_key else item["index"]
+            indices = _resolve_selector(raw_sel)
+            _apply_entry(indices, item, f"list entry {pos} ({raw_sel!r})")
     else:
         raise ValueError(
-            "set-keys spec must be a JSON object ({'0': '#ff0000'}) "
-            "or a JSON list ([{'index': 0, 'color': 'white', 'brightness': 120}])."
+            "set-keys spec must be a JSON object ({'WASD': 'cyan', '0': '#ff0000'}) "
+            "or a JSON list ([{'key': 'SPACE', 'color': 'amber', 'brightness': 180}])."
         )
 
     return color_updates, brightness_updates
@@ -591,6 +629,104 @@ def build_cli() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON output.",
     )
 
+    led_art = led_subparsers.add_parser(
+        "art",
+        help="Draw a preset pixel icon, inline ASCII/0-9 greyscale art, or @file.txt on the LED matrix.",
+        epilog=(
+            "Examples:\n"
+            "    frameworkled led art --list\n"
+            "    frameworkled led art heart --which left --hold 5\n"
+            "    frameworkled led art '..##..\\n.####.' --no-center\n"
+            "    frameworkled led art @my_art.txt --json"
+        ),
+    )
+    led_art.add_argument(
+        "pattern",
+        nargs="?",
+        default=None,
+        type=str,
+        help="Preset icon name (e.g. heart, skull, coffee, framework), inline ASCII/0-9 art (supports \\n), or @path/to/art.txt.",
+    )
+    led_art.add_argument(
+        "--which",
+        type=str,
+        default="both",
+        choices=["left", "right", "both"],
+        help="Which LED matrix module to draw on (default: both).",
+    )
+    led_art.add_argument(
+        "--no-center",
+        action="store_false",
+        dest="center",
+        default=True,
+        help="Top-left align art instead of centering on the 34x9 matrix.",
+    )
+    led_art.add_argument(
+        "--hold",
+        type=float,
+        default=0.0,
+        help="Seconds to hold before clearing (default: 0 keeps art displayed unless cleared).",
+    )
+    led_art.add_argument(
+        "--persist",
+        action="store_true",
+        help="Keep art displayed on exit even when --hold > 0.",
+    )
+    led_art.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_icons",
+        help="List all built-in preset icon names without touching hardware.",
+    )
+    led_art.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit machine-readable JSON output.",
+    )
+
+    led_bar = led_subparsers.add_parser(
+        "bar",
+        help="Draw a progress or level bar (0..100%%) on the LED matrix.",
+        epilog="Example: frameworkled led bar 75 --style meter --which left",
+    )
+    led_bar.add_argument(
+        "percent",
+        type=float,
+        help="Fill percentage (0..100).",
+    )
+    led_bar.add_argument(
+        "--style",
+        type=str,
+        default="vertical",
+        choices=["vertical", "center", "meter"],
+        help="Bar rendering style: vertical (bottom-up), center (symmetric), or meter (greyscale gradient) (default: vertical).",
+    )
+    led_bar.add_argument(
+        "--which",
+        type=str,
+        default="both",
+        choices=["left", "right", "both"],
+        help="Which LED matrix module to draw on (default: both).",
+    )
+    led_bar.add_argument(
+        "--hold",
+        type=float,
+        default=0.0,
+        help="Seconds to hold before clearing (default: 0 keeps bar displayed unless cleared).",
+    )
+    led_bar.add_argument(
+        "--persist",
+        action="store_true",
+        help="Keep bar displayed on exit even when --hold > 0.",
+    )
+    led_bar.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit machine-readable JSON output.",
+    )
+
     # --- 2. Keyboard Sub-parser (kb / keyboard) ---
     kb_parser = subparsers.add_parser(
         "kb",
@@ -612,7 +748,7 @@ def build_cli() -> argparse.ArgumentParser:
 
     kb_leds = kb_subparsers.add_parser(
         "leds",
-        help="List all keyboard LEDs with coordinates, flags, RGB, per-key brightness, and keycode.",
+        help="List all keyboard LEDs with key names, coordinates, flags, RGB, per-key brightness, and keycode.",
     )
     kb_leds.add_argument(
         "--json", action="store_true", dest="json_output", help="Emit JSON output."
@@ -664,12 +800,12 @@ def build_cli() -> argparse.ArgumentParser:
 
     kb_key_bri = kb_subparsers.add_parser(
         "key-brightness",
-        help="Set per-key hardware brightness (0..255) for one LED index or 'all' (v0.3.3+).",
+        help="Set per-key hardware brightness (0..255) for an LED index, key/zone, or 'all' (v0.3.3+).",
     )
     kb_key_bri.add_argument(
         "led",
         type=str,
-        help="LED index (0..96) or 'all'.",
+        help="LED index (0..96), key/zone selector (e.g. SPACE, WASD, F-ROW), or 'all'.",
     )
     kb_key_bri.add_argument(
         "level",
@@ -682,9 +818,19 @@ def build_cli() -> argparse.ArgumentParser:
 
     kb_set_key = kb_subparsers.add_parser(
         "set-key",
-        help="Enter Direct mode (RAM-only) and set a single key's color (and optional brightness).",
+        help="Enter Direct mode (RAM-only) and paint a key, LED index, or zone (with optional brightness).",
+        epilog=(
+            "Examples:\n"
+            "    frameworkled kb set-key 0 cyan --brightness 255\n"
+            "    frameworkled kb set-key SPACE amber\n"
+            "    frameworkled kb set-key WASD cyan --brightness 240"
+        ),
     )
-    kb_set_key.add_argument("led", type=int, help="LED index (0..96).")
+    kb_set_key.add_argument(
+        "led",
+        type=str,
+        help="LED index (0..96), key name (W, SPACE, ESC, KEY_1), zone (WASD, ARROWS, F-ROW), range, or combo.",
+    )
     kb_set_key.add_argument(
         "color",
         type=parse_color_arg,
@@ -702,18 +848,55 @@ def build_cli() -> argparse.ArgumentParser:
 
     kb_set_keys = kb_subparsers.add_parser(
         "set-keys",
-        help="Batch-update multiple keys from a JSON string or @path.json (RAM-only Direct mode).",
+        help="Batch-update keys/zones from a JSON string or @path.json (RAM-only Direct mode).",
+        epilog=(
+            "Examples:\n"
+            "    frameworkled kb set-keys '{\"WASD\": \"cyan\", \"SPACE\": \"amber\", \"ESC\": \"red\"}'\n"
+            "    frameworkled kb set-keys '[{\"key\": \"SPACE\", \"color\": \"amber\", \"brightness\": 180}]'\n"
+            "    frameworkled kb set-keys '{\"0\": \"#ff0000\", \"1\": [0, 255, 0]}'"
+        ),
     )
     kb_set_keys.add_argument(
         "spec",
         type=str,
         help=(
-            "JSON string or @file.json mapping indices to colors "
-            "({'0': '#ff0000', '1': [0,255,0]}) or list "
-            "([{'index': 0, 'color': 'white', 'brightness': 120}])."
+            "JSON string or @file.json mapping indices or key/zone names to colors "
+            "({'WASD': 'cyan', '0': '#ff0000'}) or list "
+            "([{'key': 'SPACE', 'color': 'amber', 'brightness': 180}])."
         ),
     )
     kb_set_keys.add_argument(
+        "--json", action="store_true", dest="json_output", help="Emit JSON output."
+    )
+
+    kb_mood = kb_subparsers.add_parser(
+        "mood",
+        help=(
+            "Apply a built-in RAM-only keyboard mood preset "
+            f"({', '.join(KEYBOARD_MOOD_PRESETS.keys())}) or list presets."
+        ),
+        epilog="Examples:\n    frameworkled kb mood --list\n    frameworkled kb mood cyberpunk",
+    )
+    kb_mood.add_argument(
+        "preset",
+        nargs="?",
+        default=None,
+        type=str,
+        help=f"Mood preset name ({', '.join(KEYBOARD_MOOD_PRESETS.keys())}).",
+    )
+    kb_mood.add_argument(
+        "--brightness",
+        type=parse_u8,
+        default=None,
+        help="Optional base per-key brightness override (0..255).",
+    )
+    kb_mood.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_presets",
+        help="List all built-in keyboard mood preset names without touching hardware.",
+    )
+    kb_mood.add_argument(
         "--json", action="store_true", dest="json_output", help="Emit JSON output."
     )
 
@@ -865,6 +1048,11 @@ def build_cli() -> argparse.ArgumentParser:
         default=0,
         help="Seconds to hold the text on screen after drawing (default: 0).",
     )
+    text_vert.add_argument(
+        "--persist",
+        action="store_true",
+        help="Keep text displayed on exit instead of resetting LED matrices.",
+    )
 
     text_horiz = text_subparsers.add_parser(
         "horizontal",
@@ -902,6 +1090,62 @@ def build_cli() -> argparse.ArgumentParser:
         type=float,
         default=0,
         help="Seconds to hold the text on screen after drawing (default: 0).",
+    )
+    text_horiz.add_argument(
+        "--persist",
+        action="store_true",
+        help="Keep text displayed on exit instead of resetting LED matrices.",
+    )
+
+    text_scroll = text_subparsers.add_parser(
+        "scroll",
+        help="Stream a scrolling text marquee across the LED matrix.",
+        epilog='Example: frameworkled text scroll "FRAMEWORK 16" --direction horizontal --speed 0.05 --loops 2',
+    )
+    text_scroll.add_argument("text", type=str, help="The text string to scroll.")
+    text_scroll.add_argument(
+        "--direction",
+        type=str,
+        default="horizontal",
+        choices=["horizontal", "vertical"],
+        help="Scroll direction: horizontal (right-to-left) or vertical (90-degree bottom-to-top) (default: horizontal).",
+    )
+    text_scroll.add_argument(
+        "--speed",
+        type=float,
+        default=0.05,
+        help="Delay in seconds between scroll frames (default: 0.05).",
+    )
+    text_scroll.add_argument(
+        "--loops",
+        type=int,
+        default=1,
+        help="Number of scroll passes (default: 1; use 0 to loop continuously until Ctrl+C).",
+    )
+    text_scroll.add_argument(
+        "--which",
+        type=str,
+        default="both",
+        choices=["left", "right", "both"],
+        help="Which LED matrix module to draw on (default: both).",
+    )
+    text_scroll.add_argument(
+        "--font-size",
+        type=int,
+        default=None,
+        help="Force a specific pixel font size (default: auto).",
+    )
+    text_scroll.add_argument(
+        "--step",
+        type=int,
+        default=1,
+        help="Scroll stride in pixels per frame (default: 1).",
+    )
+    text_scroll.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit machine-readable JSON output on completion.",
     )
 
     # --- 4. Anagram Sub-parser ---
@@ -1213,6 +1457,13 @@ def build_cli() -> argparse.ArgumentParser:
         help="Number of points to plot. Determines resolution (default: 500).",
     )
 
+    # --- 7. MCP Server Sub-parser ---
+    subparsers.add_parser(
+        "mcp",
+        help="Run the zero-dependency JSON-RPC 2.0 MCP server over stdio for AI agents.",
+        epilog="Example: frameworkled mcp",
+    )
+
     return parser
 
 
@@ -1435,6 +1686,7 @@ def _dispatch_kb_command(args: argparse.Namespace) -> None:
         records = [
             {
                 "index": led.index,
+                "key_name": led_index_to_key_name(led.index, led.keycode),
                 "x": led.x,
                 "y": led.y,
                 "flags": led.flags,
@@ -1449,12 +1701,16 @@ def _dispatch_kb_command(args: argparse.Namespace) -> None:
         if json_mode:
             print(json.dumps(records, indent=2))
         else:
-            print(f"{'IDX':>3} {'X':>3} {'Y':>3} {'FLG':>3} {'R':>3} {'G':>3} {'B':>3} {'BRI':>4} {'KC':>4}")
+            print(
+                f"{'IDX':>3} {'KEY':<10} {'X':>3} {'Y':>3} {'FLG':>3} "
+                f"{'R':>3} {'G':>3} {'B':>3} {'BRI':>4} {'KC':>4}"
+            )
             for rec in records:
                 bri_str = f"{rec['brightness']:>4}" if rec["brightness"] is not None else "   -"
                 print(
-                    f"{rec['index']:>3} {rec['x']:>3} {rec['y']:>3} {rec['flags']:>3} "
-                    f"{rec['r']:>3} {rec['g']:>3} {rec['b']:>3} {bri_str} {rec['keycode']:>4}"
+                    f"{rec['index']:>3} {rec['key_name']:<10} {rec['x']:>3} {rec['y']:>3} "
+                    f"{rec['flags']:>3} {rec['r']:>3} {rec['g']:>3} {rec['b']:>3} "
+                    f"{bri_str} {rec['keycode']:>4}"
                 )
         return
 
@@ -1493,23 +1749,23 @@ def _dispatch_kb_command(args: argparse.Namespace) -> None:
         return
 
     if sub == "key-brightness":
+        raw_selector = args.led
         with FW16Keyboard() as kb:
-            if args.led.strip().lower() == "all":
+            if raw_selector.strip().lower() == "all":
                 kb.fill_per_key_brightness(args.level)
-                payload = {"led": "all", "brightness": args.level}
+                payload: dict[str, Any] = {"led": "all", "brightness": args.level}
             else:
-                try:
-                    idx = int(args.led)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"Expected integer LED index or 'all', got {args.led!r}"
-                    ) from exc
-                if not (0 <= idx < kb.led_count):
-                    raise ValueError(
-                        f"LED index {idx} out of range (expected 0..{kb.led_count - 1})."
-                    )
-                kb.set_per_key_brightness({idx: args.level})
-                payload = {"led": idx, "brightness": args.level}
+                indices = resolve_key_selector(raw_selector, led_count=kb.led_count)
+                kb.set_per_key_brightness({idx: args.level for idx in indices})
+                is_single_numeric = raw_selector.strip().isdigit() and len(indices) == 1
+                if is_single_numeric:
+                    payload = {"led": indices[0], "brightness": args.level}
+                else:
+                    payload = {
+                        "led": raw_selector,
+                        "indices": indices,
+                        "brightness": args.level,
+                    }
         if json_mode:
             print(json.dumps(payload, indent=2))
         else:
@@ -1518,31 +1774,62 @@ def _dispatch_kb_command(args: argparse.Namespace) -> None:
 
     if sub == "set-key":
         r, g, b = args.color
+        raw_selector = args.led
         with FW16Keyboard() as kb:
-            if not (0 <= args.led < kb.led_count):
-                raise ValueError(
-                    f"LED index {args.led} out of range (expected 0..{kb.led_count - 1})."
-                )
+            indices = resolve_key_selector(raw_selector, led_count=kb.led_count)
             kb.set_direct_mode()
-            kb.set_single_led(args.led, r, g, b)
-            if args.brightness is not None:
-                kb.set_per_key_brightness({args.led: args.brightness})
-        payload = {
-            "index": args.led,
-            "color": [r, g, b],
-            "brightness": args.brightness,
-        }
+            if len(indices) == 1:
+                idx = indices[0]
+                kb.set_single_led(idx, r, g, b)
+                if args.brightness is not None:
+                    kb.set_per_key_brightness({idx: args.brightness})
+            else:
+                current = [(led.r, led.g, led.b) for led in kb.get_leds_info()]
+                for idx in indices:
+                    current[idx] = (r, g, b)
+                kb.set_frame(current)
+                if args.brightness is not None:
+                    kb.set_per_key_brightness({idx: args.brightness for idx in indices})
+
+        is_single_numeric = raw_selector.strip().isdigit() and len(indices) == 1
+        if is_single_numeric:
+            # Preserve exact legacy JSON schema for single numeric LED index calls.
+            payload = {
+                "index": indices[0],
+                "color": [r, g, b],
+                "brightness": args.brightness,
+            }
+        else:
+            payload = {
+                "selector": raw_selector,
+                "indices": indices,
+                "color": [r, g, b],
+                "brightness": args.brightness,
+            }
+            if len(indices) == 1:
+                payload["index"] = indices[0]
         if json_mode:
             print(json.dumps(payload, indent=2))
         else:
-            print(f"Set LED {args.led} to RGB({r}, {g}, {b})" + (
-                f" brightness={args.brightness}" if args.brightness is not None else ""
-            ) + " (RAM-only Direct mode).")
+            bri_suffix = f" brightness={args.brightness}" if args.brightness is not None else ""
+            if is_single_numeric:
+                print(
+                    f"Set LED {indices[0]} to RGB({r}, {g}, {b}){bri_suffix} (RAM-only Direct mode)."
+                )
+            else:
+                print(
+                    f"Set {raw_selector!r} ({len(indices)} LED(s): {indices}) to "
+                    f"RGB({r}, {g}, {b}){bri_suffix} (RAM-only Direct mode)."
+                )
         return
 
     if sub == "set-keys":
         color_updates, brightness_updates = _parse_set_keys_spec(args.spec)
         with FW16Keyboard() as kb:
+            if kb.led_count != ANSI_LED_COUNT:
+                color_updates, brightness_updates = _parse_set_keys_spec(
+                    args.spec, led_count=kb.led_count
+                )
             for idx in set(color_updates) | set(brightness_updates):
                 if not (0 <= idx < kb.led_count):
                     raise ValueError(
@@ -1569,6 +1856,40 @@ def _dispatch_kb_command(args: argparse.Namespace) -> None:
             print(
                 f"Updated {payload['updated']} key(s) "
                 f"(colors={payload['color_updates']}, brightness={payload['brightness_updates']}, RAM-only)."
+            )
+        return
+
+    if sub == "mood":
+        if args.list_presets:
+            names = list(KEYBOARD_MOOD_PRESETS.keys())
+            if json_mode:
+                print(json.dumps(names, indent=2))
+            else:
+                print(f"Available keyboard mood presets ({len(names)}):")
+                for name in names:
+                    desc = KEYBOARD_MOOD_PRESETS[name].get("description", "")
+                    print(f"  {name:<12} - {desc}")
+            return
+
+        if not args.preset:
+            raise ValueError(
+                "Provide a mood preset name "
+                f"({', '.join(KEYBOARD_MOOD_PRESETS.keys())}) or pass --list."
+            )
+
+        # RAM-only (save=False) Direct mode paint via DeckToolController.
+        # Do not call controller.close() so the painted mood stays active.
+        controller = DeckToolController(kb_factory=lambda: FW16Keyboard())
+        result = controller.keyboard_paint(
+            preset=args.preset,
+            base_brightness=args.brightness,
+        )
+        if json_mode:
+            print(json.dumps(result, indent=2))
+        else:
+            print(
+                f"Applied keyboard mood {result['preset']!r} "
+                f"({result['updated_leds']} LEDs, {result['brightness_mode']}, RAM-only Direct mode)."
             )
         return
 
@@ -1660,6 +1981,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         return
 
     log.verbose = args.verbose
+
+    if args.command == "mcp":
+        # MCP owns stdout exclusively for JSON-RPC 2.0 and cleans up its own
+        # DeckToolController on EOF. Never print "Done." or call reset_modules().
+        run_mcp_server()
+        return
+
     json_mode = bool(getattr(args, "json_output", False))
 
     # Only legacy LED-matrix-touching commands that do NOT manage their own
@@ -1712,6 +2040,64 @@ def main(argv: Optional[List[str]] = None) -> None:
             elif args.led_command == "stop-anim":
                 touched_legacy_led_matrix = True
                 stop_animation()
+            elif args.led_command == "art":
+                if args.list_icons:
+                    icons = sorted(PRESET_ICONS.keys())
+                    if json_mode:
+                        print(json.dumps(icons, indent=2))
+                    else:
+                        print(f"Available LED matrix preset icons ({len(icons)}):")
+                        for name in icons:
+                            rows = PRESET_ICONS[name]
+                            h = len(rows)
+                            w = max((len(row) for row in rows), default=0)
+                            print(f"  {name:<14} ({h}x{w})")
+                else:
+                    if args.pattern is None:
+                        raise ValueError(
+                            "Provide a preset icon name, inline ASCII art, @file path, or pass --list."
+                        )
+                    if args.hold < 0:
+                        raise ValueError(f"--hold must be >= 0, got {args.hold}")
+                    art_input = _resolve_art_input(args.pattern)
+                    result = draw_ascii_art(
+                        art_input,
+                        which=args.which,
+                        center=args.center,
+                    )
+                    if args.hold > 0:
+                        if not args.persist:
+                            touched_legacy_led_matrix = True
+                        log(f"Holding ASCII art for {args.hold} seconds...")
+                        time.sleep(args.hold)
+                    if json_mode:
+                        print(json.dumps(result, indent=2))
+                    else:
+                        mode_label = "greyscale" if result["greyscale"] else "binary"
+                        print(
+                            f"Drew ASCII art on {result['which']} LED matrix "
+                            f"({result['lit_pixels']} lit pixels, {mode_label})."
+                        )
+            elif args.led_command == "bar":
+                if args.hold < 0:
+                    raise ValueError(f"--hold must be >= 0, got {args.hold}")
+                result = draw_progress_bar(
+                    args.percent,
+                    style=args.style,
+                    which=args.which,
+                )
+                if args.hold > 0:
+                    if not args.persist:
+                        touched_legacy_led_matrix = True
+                    log(f"Holding progress bar for {args.hold} seconds...")
+                    time.sleep(args.hold)
+                if json_mode:
+                    print(json.dumps(result, indent=2))
+                else:
+                    print(
+                        f"Drew {result['style']} bar at {result['percent']:.1f}% "
+                        f"on {result['which']} LED matrix ({result['lit_pixels']} lit pixels)."
+                    )
 
         # --- 2. Keyboard Command Dispatch ---
         elif args.command in ("kb", "keyboard"):
@@ -1719,19 +2105,52 @@ def main(argv: Optional[List[str]] = None) -> None:
 
         # --- 3. Text Command Dispatch ---
         elif args.command == "text":
-            touched_legacy_led_matrix = True
             if args.text_command == "vertical":
+                touched_legacy_led_matrix = not args.persist
                 draw_text_vertical(args.text, args.font_size, args.which, args.row_offset)
                 if args.hold > 0:
                     log(f"Holding text for {args.hold} seconds...")
                     time.sleep(args.hold)
             elif args.text_command == "horizontal":
+                touched_legacy_led_matrix = not args.persist
                 draw_text_horizontal(
                     args.text, args.font_size, args.which, args.x_offset, args.y_offset
                 )
                 if args.hold > 0:
                     log(f"Holding text for {args.hold} seconds...")
                     time.sleep(args.hold)
+            elif args.text_command == "scroll":
+                if args.loops < 0:
+                    raise ValueError(f"--loops must be >= 0, got {args.loops}")
+                touched_legacy_led_matrix = True
+                eff_loops = None if args.loops == 0 else args.loops
+                frames_rendered = scroll_text_on_matrix(
+                    args.text,
+                    direction=args.direction,
+                    speed_sec=args.speed,
+                    loops=eff_loops,
+                    which=args.which,
+                    font_size=args.font_size,
+                    step=args.step,
+                )
+                if json_mode:
+                    print(
+                        json.dumps(
+                            {
+                                "text": args.text,
+                                "direction": args.direction,
+                                "which": args.which,
+                                "loops": args.loops,
+                                "frames_rendered": frames_rendered,
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(
+                        f"Scrolled {args.text!r} ({args.direction}) on {args.which} "
+                        f"LED matrix ({frames_rendered} frame(s))."
+                    )
 
         # --- 4. Anagram Command Dispatch ---
         elif args.command == "anagram":

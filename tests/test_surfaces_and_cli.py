@@ -1514,6 +1514,104 @@ class TestCliEndToEnd(unittest.TestCase):
             m_sync.assert_not_called()
             m_reset.assert_not_called()
 
+    def test_new_creative_keymap_mood_and_mcp_cli_commands(self) -> None:
+        # 1. mcp subcommand: exclusive stdout, never calls reset_modules or prints "Done."
+        with (
+            mock.patch.object(cli, "run_mcp_server") as m_mcp,
+            mock.patch.object(cli, "reset_modules") as m_reset,
+        ):
+            out, err = self._run_cli(["mcp"])
+            self.assertEqual(out, "")
+            self.assertEqual(err, "")
+            m_mcp.assert_called_once_with()
+            m_reset.assert_not_called()
+
+        # 2. led art --list, led art heart, led bar 75, text scroll
+        with (
+            mock.patch.object(cli, "draw_ascii_art", return_value={"width": 9, "height": 34, "lit_pixels": 20, "greyscale": False, "which": "both"}) as m_art,
+            mock.patch.object(cli, "draw_progress_bar", return_value={"width": 9, "height": 34, "percent": 75.0, "style": "meter", "which": "both"}) as m_bar,
+            mock.patch.object(cli, "scroll_text_on_matrix", return_value=12) as m_scroll,
+            mock.patch.object(cli, "reset_modules") as m_reset,
+        ):
+            out, _ = self._run_cli(["led", "art", "--list", "--json"])
+            self.assertNotIn("Done.", out)
+            icons = json.loads(out)
+            self.assertIn("heart", icons)
+            self.assertIn("framework", icons)
+            m_art.assert_not_called()
+            m_reset.assert_not_called()
+
+            out, _ = self._run_cli(["led", "art", "heart", "--json"])
+            self.assertEqual(json.loads(out)["lit_pixels"], 20)
+            m_art.assert_called_once()
+            m_reset.assert_not_called()
+
+            out, _ = self._run_cli(["led", "bar", "75", "--style", "meter", "--json"])
+            self.assertEqual(json.loads(out)["percent"], 75.0)
+            m_bar.assert_called_once()
+            m_reset.assert_not_called()
+
+            self._run_cli(["text", "scroll", "HI", "--direction", "horizontal", "--speed", "0", "--loops", "1"])
+            m_scroll.assert_called_once()
+            m_reset.assert_called_once()
+
+        # 3. kb leds key_name, kb set-key SPACE, kb set-keys WASD/ESC, kb mood --list & cyberpunk
+        transport = FakeHidTransport(led_count=97, supports_ext=True)
+
+        def make_kb(*args: Any, **kwargs: Any) -> khid.FW16Keyboard:
+            transport.closed = False
+            return khid.FW16Keyboard(transport=transport)
+
+        with (
+            mock.patch.object(cli, "FW16Keyboard", side_effect=make_kb),
+            mock.patch.object(cli, "reset_modules") as m_reset,
+        ):
+            out, _ = self._run_cli(["kb", "leds", "--json"])
+            leds_data = json.loads(out)
+            self.assertEqual(len(leds_data), 97)
+            self.assertEqual(leds_data[0]["key_name"], "ESC")
+            for idx in range(86, 92):
+                self.assertEqual(leds_data[idx]["key_name"], "SPACE")
+
+            out, _ = self._run_cli(["kb", "set-key", "SPACE", "amber", "--json"])
+            res = json.loads(out)
+            self.assertEqual(res["indices"], [86, 87, 88, 89, 90, 91])
+            for idx in range(86, 92):
+                self.assertEqual(
+                    (transport.leds[idx]["r"], transport.leds[idx]["g"], transport.leds[idx]["b"]),
+                    (255, 140, 20),
+                )
+
+            out, _ = self._run_cli(["kb", "set-keys", '{"WASD": "cyan", "ESC": "red"}', "--json"])
+            res = json.loads(out)
+            self.assertEqual(res["updated"], 6)  # W, A, S, D + ESC (0, 1)
+            self.assertEqual(
+                (transport.leds[35]["r"], transport.leds[35]["g"], transport.leds[35]["b"]),
+                (0, 220, 255),
+            )
+            self.assertEqual(
+                (transport.leds[0]["r"], transport.leds[0]["g"], transport.leds[0]["b"]),
+                (255, 0, 0),
+            )
+
+            out, _ = self._run_cli(["kb", "mood", "--list", "--json"])
+            moods = json.loads(out)
+            self.assertIn("cyberpunk", moods)
+            self.assertIn("nightlight", moods)
+
+            out, _ = self._run_cli(["kb", "mood", "cyberpunk", "--json"])
+            mood_res = json.loads(out)
+            self.assertEqual(mood_res["preset"], "cyberpunk")
+
+            # Verify zero LED matrix resets and zero EEPROM saves
+            m_reset.assert_not_called()
+            self.assertEqual(transport.eeprom_saves, [])
+            for pkt in transport.written_packets:
+                if pkt[1] == khid.CMD_SET_MODE:
+                    self.assertEqual(pkt[7], 0)
+                elif pkt[1] == khid.CMD_EXT_SET_UNIVERSAL_BRIGHTNESS:
+                    self.assertEqual(pkt[3], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,9 @@ A Python library and unified CLI (`frameworkled`) for controlling the **Framewor
 * **Pure-NumPy Tick-Based Simulation Engine**: Grid-size-agnostic vectorized cellular automata and lattice models with fixed still-life/oscillation/empty halt detection and smooth afterglow trails (`--trail-decay`).
 * **RGB-Native Cellular Automata**: New `brians-brain` (3-state firing/dying/off), `generations` (multi-state Star Wars `345/2/4` and custom `S/B/C` rules), and `elementary` (Wolfram 1D rules `0..255` scrolling upward).
 * **White / Nightlight Background & OpenRGB Base-Layer Coexistence**: Render animations over a dimmed white/warm/indigo backlight (`--bg-color white --bg-brightness 55`), snapshot your live OpenRGB Direct keyboard layout (`--bg-source current`), or load a saved JSON snapshot (`--bg-file layout.json`) and automatically restore your original keyboard state on exit.
+* **Key-Name & Zone Painting + Built-in Mood Presets**: Address any of the 97 ANSI keyboard LEDs by canonical key name (`SPACE`, `ESC`, `W`, `KEY_1`), zone (`WASD`, `ARROWS`, `F-ROW`, `MODIFIERS`, `ROW0`..`ROW5`), range (`F1-F12`), or apply 8 RAM-only mood presets (`cyberpunk`, `cozy`, `vaporwave`, `gaming`, `coding`, `nightlight`, `rainbow`, `matrix`).
+* **LED Matrix Creative Tools**: Stream horizontal/vertical scrolling marquee banners (`text scroll`), draw 15 built-in pixel icons or custom binary/greyscale ASCII art (`led art`), and render progress/level meters (`led bar`).
+* **AI Control (Zero-Dep MCP Server, Ollama/OpenAI Toolset & `SKILL.md`)**: Run `frameworkled mcp` as a pure-stdlib stdio MCP server, plug `framework_led_matrix.ai_tools` into local Ollama or OpenAI SDKs, or hand [SKILL.md](SKILL.md) to any coding agent.
 * **Safe Bring-Your-Own-UF2 (BYO-UF2) Flasher**: Full 512-byte block RP2040 UF2 validation, SHA-256 verification, USB VID/PID gating (`32ac:0012` only), multi-RP2040 cross-flash prevention, and `INFO_UF2.TXT` mount verification. Zero `.uf2` binaries are bundled.
 
 ---
@@ -39,6 +42,16 @@ frameworkled sim bml --target keyboard --density 0.35
 
 # Multi-target screensaver mode
 frameworkled background --target keyboard --bg-color white --bg-brightness 55
+
+# Key-name / zone painting & built-in mood presets (RAM-only Direct mode)
+frameworkled kb set-key SPACE amber
+frameworkled kb set-keys '{"WASD": "cyan", "ARROWS": "magenta", "ESC": "red"}'
+frameworkled kb mood cyberpunk
+
+# LED Matrix creative tools (scrolling text, preset icons / ASCII art, level meters)
+frameworkled text scroll "FRAMEWORK 16" --direction horizontal --speed 0.05 --loops 2
+frameworkled led art heart --which left --hold 5
+frameworkled led bar 75 --style meter --which right
 ```
 
 ---
@@ -92,6 +105,8 @@ All multi-target simulations (`sim gof`, `sim outer`, `sim inner`, `sim bml`, `s
 * `frameworkled led version [--json]`: Query firmware versions for left and right modules.
 * `frameworkled led ports [--json]`: List detected serial ports and Framework `32ac:0020` verification flags.
 * `frameworkled led brightness <0..255> [--which left|right|both]`: Set global LED matrix brightness.
+* `frameworkled led art [pattern] [--which left|right|both] [--no-center] [--hold 0] [--persist] [--list] [--json]`: Draw one of 15 built-in 9-column preset icons (`heart`, `skull`, `coffee`, `framework`, `star`, `bolt`, `smile`, `music`, etc.), inline binary or `0`-`9` greyscale ASCII art (supports `\n` escapes), or `@path/to/art.txt`. Use `--list` to print all preset icon names without touching hardware. Stays displayed when `--hold 0`; clears after holding if `--hold > 0` (unless `--persist`).
+* `frameworkled led bar <percent> [--style vertical|center|meter] [--which left|right|both] [--hold 0] [--persist] [--json]`: Draw a bottom-up (`vertical`), symmetric (`center`), or greyscale-gradient (`meter`) progress/level bar (`0..100`).
 * `frameworkled led clear`: Clear both LED matrices (all LEDs OFF).
 * `frameworkled led fill [--hold <sec>]`: Fill both LED matrices (all LEDs ON).
 * `frameworkled led start-anim`: Start built-in LED matrix hardware animation.
@@ -105,12 +120,13 @@ All multi-target simulations (`sim gof`, `sim outer`, `sim inner`, `sim bml`, `s
 Keyboard commands are strictly isolated from LED Matrix serial ports and default to RAM-only (`save=0`) operation to prevent RP2040 EEPROM flash wear. Most subcommands support `--json` for clean scripting and agent automation.
 
 * `frameworkled kb info [--json]`: Protocol version (`v14`), QMK version, LED count (`97`), current mode, speed, HSV, and `v0.3.3` extended brightness capability.
-* `frameworkled kb leds [--json]`: List all 97 LEDs (`index, x, y, flags, r, g, b, brightness, keycode`).
+* `frameworkled kb leds [--json]`: List all 97 LEDs (`index, key_name, x, y, flags, r, g, b, brightness, keycode`).
 * `frameworkled kb mode <id_or_name> [--speed 128] [--hsv H,S,V] [--save] [--json]`: Set QMK RGB Matrix mode (`0..42` or name such as `static`, `breathing`, `cycle_left_right`, `digital_rain`, `direct`). RAM-only unless `--save` is passed.
 * `frameworkled kb brightness <0..255> [--save] [--json]`: Set universal hardware brightness across all 42 modes (`v0.3.3+` `0xF0`). RAM-only unless `--save` is passed.
-* `frameworkled kb key-brightness <led_idx|all> <0..255> [--json]`: Set per-key hardware brightness for one key or all keys (`v0.3.3+` `0xF1`/`0xF2`).
-* `frameworkled kb set-key <led_idx> <color> [--brightness 0..255] [--json]`: Enter RAM-only Direct mode and set one key's RGB color (and optional per-key brightness).
-* `frameworkled kb set-keys <json_spec|@file.json> [--json]`: Batch-update keys in RAM-only Direct mode. Accepts either a dict (`'{"0": "#ff0000", "1": [0, 255, 0]}'`) or a list (`'[{"index": 0, "color": "white", "brightness": 120}]'`).
+* `frameworkled kb key-brightness <key_or_index|all> <0..255> [--json]`: Set per-key hardware brightness for an LED index, key/zone (`SPACE`, `WASD`, `F-ROW`), or `all` (`v0.3.3+` `0xF1`/`0xF2`).
+* `frameworkled kb set-key <key_or_index> <color> [--brightness 0..255] [--json]`: Enter RAM-only Direct mode and paint a single LED index (`0`..`96`), canonical key/alias (`SPACE`, `ESC`, `W`, `KEY_1`), zone (`WASD`, `ARROWS`, `F-ROW`, `MODIFIERS`, `ROW0`..`ROW5`), range (`F1-F12`), or combo (`W,A,S,D`). Multi-LED wide keys (such as `SPACE`, LEDs `86..91`) paint all constituent LEDs atomically.
+* `frameworkled kb set-keys <json_spec|@file.json> [--json]`: Batch-update keys/zones in RAM-only Direct mode. Accepts dicts (`'{"WASD": "cyan", "ARROWS": "magenta", "ESC": "red"}'`, `'{"0": "#ff0000", "WASD": {"color": "cyan", "brightness": 200}}'`) or lists (`'[{"key": "SPACE", "color": "amber", "brightness": 180}]'`, `'[{"index": 0, "color": "white", "brightness": 120}]'`).
+* `frameworkled kb mood [preset] [--brightness 0..255] [--list] [--json]`: Apply one of 8 RAM-only mood presets (`cyberpunk`, `cozy`, `vaporwave`, `gaming`, `coding`, `nightlight`, `rainbow`, `matrix`) in Direct mode without touching LED matrices. Use `--list` to inspect presets offline.
 * `frameworkled kb fill <color> [--brightness 0..255] [--hold 0] [--restore] [--json]`: Fill all keys with a color (and optional per-key brightness), optionally holding and restoring the previous state.
 * `frameworkled kb clear [--json]`: Turn all keys off in RAM-only Direct mode.
 * `frameworkled kb snapshot <out.json> [--json]`: Capture live Direct RGB colors, per-key brightness, and universal brightness to a version-1 JSON snapshot.
@@ -166,10 +182,50 @@ Cycles randomly through target-appropriate scenes (all 12 scenes on `ledmatrix`;
 
 ### `text`, `anagram`, and `math` — LED Matrix Utilities
 
-* `frameworkled text vertical <text> [--font-size N] [--which left|right|both] [--row-offset N] [--hold sec]`
-* `frameworkled text horizontal <text> [--font-size N] [--which left|right|both] [--x-offset N] [--y-offset N] [--hold sec]`
+* `frameworkled text vertical <text> [--font-size N] [--which left|right|both] [--row-offset N] [--hold sec] [--persist]`
+* `frameworkled text horizontal <text> [--font-size N] [--which left|right|both] [--x-offset N] [--y-offset N] [--hold sec] [--persist]`
+* `frameworkled text scroll <text> [--direction horizontal|vertical] [--speed 0.05] [--loops 1] [--which left|right|both] [--font-size N] [--step 1] [--json]`: Stream a scrolling marquee across the LED matrix (`--loops 0` scrolls continuously until Ctrl+C) and clear cleanly on exit.
 * `frameworkled anagram draw <word> [--which left|right|both] [--no-animate]`
 * `frameworkled math plot <sin|cos|tan|exp|log|tanh|...> [--points 500]`
+
+---
+
+## AI Control: Local MCP Server, Ollama/Python Toolset & `SKILL.md`
+
+Control all three Framework Laptop 16 modules safely from MCP clients, local Ollama models, OpenAI-compatible SDKs, or shell-capable coding agents. All AI/MCP tools are strictly RAM-only (`save=False`), never expose firmware flashing or bootloader commands, and automatically capture and restore your original keyboard lighting when the session ends.
+
+### 1. Zero-Dependency MCP Server (`frameworkled mcp`)
+
+`frameworkled mcp` launches a pure-stdlib JSON-RPC 2.0 stdio MCP server exposing 7 stateful tools: `deck_status`, `matrix_display`, `keyboard_paint`, `set_brightness`, `start_animation`, `stop_animation`, and `keyboard_snapshot`.
+
+Add this snippet to your MCP client configuration (Claude Code, Codex, Cursor, Gemini CLI, Zed, etc.):
+
+```json
+{
+  "mcpServers": {
+    "framework-16-input-deck": {
+      "command": "frameworkled",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### 2. Local Ollama / OpenAI Python Toolset (`framework_led_matrix.ai_tools`)
+
+```python
+import ollama
+from framework_led_matrix.ai_tools import DeckToolController, get_openai_tools
+
+with DeckToolController() as deck:
+    res = ollama.chat(model="qwen2.5:14b", messages=[{"role": "user", "content": "Cyberpunk keyboard and coffee icon on left matrix"}], tools=get_openai_tools())
+    for tc in res.message.tool_calls or []:
+        print(deck.call_tool(tc.function.name, tc.function.arguments))
+```
+
+### 3. Agent Skill File (`SKILL.md`)
+
+Point shell-capable coding agents to **[SKILL.md](SKILL.md)** for a concise decision guide, copy-paste CLI and MCP workflows, full selector/icon/mood catalogs, and hardware safety rules.
 
 ---
 
