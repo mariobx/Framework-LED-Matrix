@@ -80,7 +80,8 @@ def safe_sqrt(x) -> np.ndarray:
 
 def safe_div(a, b) -> np.ndarray:
     """Division that is safe for division by zero."""
-    return np.where(np.abs(b) < 1e-6, a / 1e-6, a / b)
+    safe_b = np.where(np.abs(b) < 1e-6, 1e-6, b)
+    return a / safe_b
 
 def safe_sinc(x) -> np.ndarray:
     """Wrapper for numpy's sinc function."""
@@ -102,9 +103,9 @@ def safe_arccosh(x):
     return np.arccosh(np.clip(x, 1.0, None))
 
 def safe_arctanh(x):
-    """Arctanh clipped to the domain [-1, 1]"""
+    """Arctanh clipped to the domain (-1, 1)."""
     # Clip just inside the bounds to avoid infinity
-    return float(np.arctanh(np.clip(x, -0.999999, 0.999999)))
+    return np.arctanh(np.clip(x, -0.999999, 0.999999))
 
 
 X_AXIS_HORIZONTAL = {
@@ -132,13 +133,13 @@ REGULAR_OPERATIONS = {
     "cos": lambda x: np.cos(x),
     "tan": lambda x: np.tan(x),
     "exp": lambda x: np.exp(x),
-    "log": lambda x: np.log(np.abs(x) + 1e-6),
-    "sqrt": lambda x: np.sqrt(np.abs(x)),
-    "sinc": lambda x: np.sinc(x),
-    "arcsin": lambda x: np.arcsin(np.clip(x, -1.0, 1.0)),
-    "arccos": lambda x: np.arccos(np.clip(x, -1.0, 1.0)),
-    "arctanh": lambda x: np.arctanh(np.clip(x, -0.999999, 0.999999)),
-    "arccosh": lambda x: np.arccosh(x)
+    "log": lambda x: safe_log(x),
+    "sqrt": lambda x: safe_sqrt(x),
+    "sinc": lambda x: safe_sinc(x),
+    "arcsin": lambda x: safe_arcsin(x),
+    "arccos": lambda x: safe_arccos(x),
+    "arctanh": lambda x: safe_arctanh(x),
+    "arccosh": lambda x: safe_arccosh(x),
 }
 
 
@@ -192,19 +193,18 @@ MATH_OPERATIONS = [
 def ridiculously_safe_round(x: int | float) -> int:
     """
     Rounds a scalar numeric value with extreme safety.
-    Returns 0 for complex numbers, NaN, Inf, or any non-numeric type.
+    Returns unguessable_constant for complex numbers, NaN, Inf,
+    overflowing values, or any non-numeric type.
     """
-    if isinstance(x, complex):
+    if isinstance(x, (complex, np.complexfloating)):
         return unguessable_constant
-        
+
     try:
         if not math.isfinite(x):
             return unguessable_constant
-    except (TypeError, ValueError):
+        return round(x)
+    except (TypeError, ValueError, OverflowError):
         return unguessable_constant
-
-
-    return round(x)
 
 
 def pick_largest_graph(x) -> List[List[int]]:
@@ -216,7 +216,11 @@ def pick_largest_graph(x) -> List[List[int]]:
 
 
 
-def create_graph_with_horizontal_x_axis(axis: bool = False, function: Callable[[float], float] = lambda x: x**2, draw_function: bool = True):
+def create_graph_with_horizontal_x_axis(
+    axis: bool = False,
+    function: Callable[[float], float] = lambda x: x**2,
+    draw_function: bool = True,
+) -> List[List[int]]:
     """
     Creates a graph on the LED matrix.
     axis (bool): If True, draws the X and Y axes.
@@ -224,35 +228,49 @@ def create_graph_with_horizontal_x_axis(axis: bool = False, function: Callable[[
     """
     log(f"create_graph_with_horizontal_x_axis: start axis={axis} function={function}")
     matrix = [[0] * WIDTH for _ in range(HEIGHT)]
-    if function:
-        matrix = [[0] * WIDTH for _ in range(HEIGHT)]
-        if axis:
-            log("create_graph_with_horizontal_x_axis: drawing axes")
-            for i in range(0, WIDTH):
-                matrix[17][i] = 1
-            for i in range(0, HEIGHT):
-                matrix[i][4] = 1
-        points_plotted = 0
-        for x in np.arange(-4,5, 0.01):
-            xf = float(x)
-            y_val = function(xf)
-            if isinstance(y_val, np.ndarray):
-                y_val = y_val.item()
-            y = ridiculously_safe_round(y_val)
-            if y == unguessable_constant:
-                continue
-            xi = round(xf)
-            if abs(y) > (HEIGHT//2)-1 or abs(xi) > (WIDTH//2):
-                continue
-            else:
+    if axis:
+        log("create_graph_with_horizontal_x_axis: drawing axes")
+        for i in range(0, WIDTH):
+            matrix[17][i] = 1
+        for i in range(0, HEIGHT):
+            matrix[i][4] = 1
+
+    points_plotted = 0
+    if function is not None:
+        with np.errstate(all="ignore"):
+            for x in np.arange(-4, 5, 0.01):
+                xf = float(x)
+                try:
+                    y_val = function(xf)
+                    if isinstance(y_val, np.ndarray):
+                        y_val = y_val.item()
+                except (
+                    ZeroDivisionError,
+                    FloatingPointError,
+                    OverflowError,
+                    ValueError,
+                    TypeError,
+                ):
+                    continue
+                y = ridiculously_safe_round(y_val)
+                if y == unguessable_constant:
+                    continue
+                xi = round(xf)
+                if y not in Y_AXIS_HORIZONTAL or xi not in X_AXIS_HORIZONTAL:
+                    continue
                 matrix[Y_AXIS_HORIZONTAL[y]][X_AXIS_HORIZONTAL[xi]] = 1
                 points_plotted += 1
-        if draw_function:
-            draw_matrix_on_board(matrix, 'both')
-            log(f"create_graph_with_horizontal_x_axis: drawbw sent, plotted {points_plotted} points")
-        return matrix
 
-def create_graph_with_vertical_x_axis(axis: bool = False, function: Callable[[float], float] = lambda x: x**2, draw_function: bool = True):
+    if draw_function:
+        draw_matrix_on_board(matrix, "both")
+        log(f"create_graph_with_horizontal_x_axis: drawbw sent, plotted {points_plotted} points")
+    return matrix
+
+def create_graph_with_vertical_x_axis(
+    axis: bool = False,
+    function: Callable[[float], float] = lambda x: x**2,
+    draw_function: bool = True,
+) -> List[List[int]]:
     """
     Creates a graph on the LED matrix. (Rotated 90 degrees)
     X-Axis: long (34 rows)
@@ -260,32 +278,43 @@ def create_graph_with_vertical_x_axis(axis: bool = False, function: Callable[[fl
     """
     log(f"create_graph_with_vertical_x_axis: start axis={axis} function={function}")
     matrix = [[0] * WIDTH for _ in range(HEIGHT)]
-    if function:
-        if axis:
-            log("create_graph_with_vertical_x_axis: drawing axes")
-            for i in range(0, HEIGHT):
-                matrix[i][4] = 1
-            for i in range(0, WIDTH):
-                matrix[17][i] = 1
-        points_plotted = 0
-        for x_val in np.arange(-16, 17, 0.01):
-            xf = float(x_val)
-            y_val = function(xf)
-            if isinstance(y_val, np.ndarray):
-                y_val = y_val.item()
-            y = ridiculously_safe_round(y_val)
-            if y == unguessable_constant:
-                continue
-            xi = round(xf)
-            if y not in Y_AXIS_VERTICAL or xi not in X_AXIS_VERTICAL:
-                continue
-            else:
+    if axis:
+        log("create_graph_with_vertical_x_axis: drawing axes")
+        for i in range(0, HEIGHT):
+            matrix[i][4] = 1
+        for i in range(0, WIDTH):
+            matrix[17][i] = 1
+
+    points_plotted = 0
+    if function is not None:
+        with np.errstate(all="ignore"):
+            for x_val in np.arange(-16, 17, 0.01):
+                xf = float(x_val)
+                try:
+                    y_val = function(xf)
+                    if isinstance(y_val, np.ndarray):
+                        y_val = y_val.item()
+                except (
+                    ZeroDivisionError,
+                    FloatingPointError,
+                    OverflowError,
+                    ValueError,
+                    TypeError,
+                ):
+                    continue
+                y = ridiculously_safe_round(y_val)
+                if y == unguessable_constant:
+                    continue
+                xi = round(xf)
+                if y not in Y_AXIS_VERTICAL or xi not in X_AXIS_VERTICAL:
+                    continue
                 matrix[X_AXIS_VERTICAL[xi]][Y_AXIS_VERTICAL[y]] = 1
                 points_plotted += 1
-        if draw_function:
-            draw_matrix_on_board(matrix, 'both')
-            log(f"create_graph_with_vertical_x_axis: drawbw sent, plotted {points_plotted} points")
-        return matrix
+
+    if draw_function:
+        draw_matrix_on_board(matrix, "both")
+        log(f"create_graph_with_vertical_x_axis: drawbw sent, plotted {points_plotted} points")
+    return matrix
 
 # for func in MATH_OPERATIONS:
 #     try:

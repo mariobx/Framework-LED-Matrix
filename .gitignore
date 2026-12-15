@@ -4,3 +4,8 @@ venv/
 framework_led_matrix.egg-info/
 dist/
 Framework_LED_Matrix.egg-info/
+build/
+.pytest_cache/
+*.uf2
+*.UF2
+

@@ -4,16 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Framework-LED-Matrix"
-version = "0.1.12"
+version = "0.2.0"
 authors = [
   { name = "mariobx" },
 ]
-description = "A comprehensive CLI and library for the Framework 16 LED Matrix modules, featuring simulations, text rendering, and math visualizations."
+description = "CLI and Python library for the Framework Laptop 16 LED Matrix modules, ANSI RGB Keyboard, and Unified 3-Module Input Deck, featuring pure-NumPy cellular automata, OpenRGB v14 + per-key brightness control, text rendering, math visualizations, and a safe BYO-UF2 flasher."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = {text = "GPL-3.0-only"}
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
     "Topic :: System :: Hardware",
@@ -22,11 +25,8 @@ dependencies = [
     "numpy>=1.21.0",
     "matplotlib>=3.5.0",
     "pyserial>=3.5",
-    "cellpylib>=2.4.0",
     "nltk>=3.7",
     "pillow>=9.0.0",
-    "tqdm>=4.64.0",
-    "click>=8.1.0",
 ]
 
 [project.urls]
@@ -37,5 +37,14 @@ dependencies = [
 frameworkled = "cli:main"
 
 [tool.setuptools]
-packages = ["framework_led_matrix", "framework_led_matrix.apps", "framework_led_matrix.core", "framework_led_matrix.simulations", "framework_led_matrix.utils"]
+packages = [
+    "framework_led_matrix",
+    "framework_led_matrix.apps",
+    "framework_led_matrix.core",
+    "framework_led_matrix.simulations",
+    "framework_led_matrix.utils",
+]
 py-modules = ["cli"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.uf2", "*.UF2"]
