@@ -11,13 +11,12 @@ authors = [
 description = "CLI and Python library for the Framework Laptop 16 LED Matrix modules, ANSI RGB Keyboard, and Unified 3-Module Input Deck, featuring pure-NumPy cellular automata, OpenRGB v14 + per-key brightness control, text rendering, math visualizations, and a safe BYO-UF2 flasher."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "GPL-3.0-only"}
+license = { file = "LICENSE" }
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
     "Topic :: System :: Hardware",
 ]
